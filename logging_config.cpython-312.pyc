@@ -1,0 +1,232 @@
+"""
+Binance Futures Testnet REST client.
+
+Wraps raw HTTP calls with:
+  - HMAC-SHA256 request signing
+  - Structured logging of every request / response / error
+  - Typed exception hierarchy
+  - Automatic timestamp + recvWindow injection
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import time
+from typing import Any, Dict, Optional
+from urllib.parse import urlencode
+
+import requests
+
+from bot.logging_config import get_logger
+
+logger = get_logger("client")
+
+BASE_URL = "https://testnet.binancefuture.com"
+RECV_WINDOW = 5000  # ms
+
+
+class BinanceAPIError(Exception):
+    """Raised when Binance returns a non-2xx HTTP status or an error JSON body."""
+
+    def __init__(self, code: int, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(f"BinanceAPIError [{code}]: {message}")
+
+
+class NetworkError(Exception):
+    """Raised on connection / timeout failures."""
+
+
+class BinanceFuturesClient:
+    """
+    Thin, stateless client for Binance USDT-M Futures Testnet.
+
+    Parameters
+    ----------
+    api_key : str
+        Your testnet API key.
+    api_secret : str
+        Your testnet API secret.
+    timeout : int
+        HTTP request timeout in seconds (default: 10).
+    """
+
+    def __init__(self, api_key: str, api_secret: str, timeout: int = 10):
+        if not api_key or not api_secret:
+            raise ValueError("api_key and api_secret must not be empty.")
+        self._api_key = api_key
+        self._api_secret = api_secret.encode()
+        self._timeout = timeout
+        self._session = requests.Session()
+        self._session.headers.update(
+            {
+                "X-MBX-APIKEY": self._api_key,
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+        )
+        logger.info("BinanceFuturesClient initialised (base_url=%s)", BASE_URL)
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _sign(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Append timestamp, recvWindow, and HMAC signature to params."""
+        params["timestamp"] = int(time.time() * 1000)
+        params["recvWindow"] = RECV_WINDOW
+        query = urlencode(params)
+        sig = hmac.new(self._api_secret, query.encode(), hashlib.sha256).hexdigest()
+        params["signature"] = sig
+        return params
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        params: Optional[Dict[str, Any]] = None,
+        signed: bool = True,
+    ) -> Any:
+        """
+        Execute a signed (or unsigned) HTTP request and return the parsed JSON.
+
+        Logs the outgoing request and the incoming response at DEBUG level,
+        and logs errors at ERROR level.
+        """
+        params = params or {}
+        if signed:
+            params = self._sign(params)
+
+        url = BASE_URL + path
+        # Sanitise log output — never log the raw secret
+        safe_params = {k: v for k, v in params.items() if k != "signature"}
+        logger.debug("→ %s %s  params=%s", method.upper(), url, safe_params)
+
+        try:
+            response = self._session.request(
+                method,
+                url,
+                params=params if method.upper() == "GET" else None,
+                data=params if method.upper() != "GET" else None,
+                timeout=self._timeout,
+            )
+        except requests.exceptions.Timeout as exc:
+            logger.error("Request timed out: %s %s — %s", method, url, exc)
+            raise NetworkError(f"Request timed out after {self._timeout}s") from exc
+        except requests.exceptions.ConnectionError as exc:
+            logger.error("Connection error: %s %s — %s", method, url, exc)
+            raise NetworkError(f"Connection error: {exc}") from exc
+
+        logger.debug(
+            "← %s %s  status=%s  body=%s",
+            method.upper(),
+            url,
+            response.status_code,
+            response.text[:500],  # truncate huge responses in logs
+        )
+
+        # Parse JSON (Binance always returns JSON)
+        try:
+            data = response.json()
+        except ValueError:
+            logger.error("Non-JSON response (status=%s): %s", response.status_code, response.text)
+            raise BinanceAPIError(-1, f"Non-JSON response: {response.text[:200]}")
+
+        # Binance error responses carry a numeric 'code' field < 0
+        if not response.ok or (isinstance(data, dict) and data.get("code", 0) < 0):
+            code = data.get("code", response.status_code) if isinstance(data, dict) else response.status_code
+            msg = data.get("msg", str(data)) if isinstance(data, dict) else str(data)
+            logger.error("API error  code=%s  msg=%s", code, msg)
+            raise BinanceAPIError(code, msg)
+
+        return data
+
+    # ------------------------------------------------------------------
+    # Public API methods
+    # ------------------------------------------------------------------
+
+    def get_server_time(self) -> int:
+        """Return Binance server time in milliseconds (unauthenticated)."""
+        data = self._request("GET", "/fapi/v1/time", signed=False)
+        return data["serverTime"]
+
+    def get_exchange_info(self) -> Dict[str, Any]:
+        """Return exchange info (symbols, filters, etc.) — unauthenticated."""
+        return self._request("GET", "/fapi/v1/exchangeInfo", signed=False)
+
+    def get_account(self) -> Dict[str, Any]:
+        """Return authenticated account information."""
+        return self._request("GET", "/fapi/v2/account")
+
+    def place_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        quantity: str,
+        price: Optional[str] = None,
+        time_in_force: str = "GTC",
+        stop_price: Optional[str] = None,
+        reduce_only: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Send a new order to Binance Futures.
+
+        Parameters
+        ----------
+        symbol        : e.g. "BTCUSDT"
+        side          : "BUY" | "SELL"
+        order_type    : "MARKET" | "LIMIT" | "STOP_MARKET"
+        quantity      : string representation of the order quantity
+        price         : required for LIMIT orders
+        time_in_force : default GTC; irrelevant for MARKET
+        stop_price    : required for STOP_MARKET
+        reduce_only   : whether the order can only reduce the position
+        """
+        params: Dict[str, Any] = {
+            "symbol": symbol,
+            "side": side,
+            "type": order_type,
+            "quantity": quantity,
+        }
+
+        if order_type == "LIMIT":
+            if not price:
+                raise ValueError("price is required for LIMIT orders")
+            params["price"] = price
+            params["timeInForce"] = time_in_force
+
+        if order_type == "STOP_MARKET":
+            if not stop_price and not price:
+                raise ValueError("stopPrice is required for STOP_MARKET orders")
+            params["stopPrice"] = stop_price or price
+
+        if reduce_only:
+            params["reduceOnly"] = "true"
+
+        logger.info(
+            "Placing order: symbol=%s side=%s type=%s qty=%s price=%s",
+            symbol, side, order_type, quantity, price or "N/A",
+        )
+        result = self._request("POST", "/fapi/v1/order", params=params)
+        logger.info(
+            "Order placed: orderId=%s status=%s executedQty=%s",
+            result.get("orderId"),
+            result.get("status"),
+            result.get("executedQty"),
+        )
+        return result
+
+    def cancel_order(self, symbol: str, order_id: int) -> Dict[str, Any]:
+        """Cancel an open order by orderId."""
+        params = {"symbol": symbol, "orderId": order_id}
+        logger.info("Cancelling order: symbol=%s orderId=%s", symbol, order_id)
+        return self._request("DELETE", "/fapi/v1/order", params=params)
+
+    def get_open_orders(self, symbol: Optional[str] = None) -> Any:
+        """Return all open orders, optionally filtered by symbol."""
+        params: Dict[str, Any] = {}
+        if symbol:
+            params["symbol"] = symbol
+        return self._request("GET", "/fapi/v1/openOrders", params=params)
